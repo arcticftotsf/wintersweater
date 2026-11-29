@@ -46,7 +46,19 @@ function updatePageScale() {
         // 端数で1px見切れないよう、少し小さめに切り捨てる
         const scale = Math.max(0.1, Math.floor(raw * 1000) / 1000 - 0.002);
 
-        elements.editorPages.style.zoom = String(scale);
+        // CSSの zoom は文字の折り返し計算まで変えてしまい、
+        // 測定した列数と表示がずれるため、transform で縮小する。
+        // transform はレイアウト（折り返し）に影響しない。
+        const pages = elements.editorPages;
+        const naturalHeight = pages.offsetHeight;
+
+        pages.style.zoom = "";
+        pages.style.transformOrigin = "top center";
+        pages.style.transform = scale < 1 ? `scale(${scale})` : "";
+
+        // transform は占有領域を縮めないため、余白で縮めた分を打ち消す
+        pages.style.marginBottom =
+            `${-(naturalHeight * (1 - Math.min(scale, 1)))}px`;
     }
 
     if (!pageScaleObserver && window.ResizeObserver) {
@@ -61,19 +73,10 @@ export function getPageCapacity() {
     return chars * lines;
 }
 
-export function splitIntoPages(content) {
-    const characters = [...content];
-    const capacity = getPageCapacity();
-    const pages = [];
-
-    for (let i = 0; i < characters.length; i += capacity) {
-        pages.push(characters.slice(i, i + capacity).join(""));
-    }
-
-    return pages.length ? pages : [""];
-}
-
-export function getPageStyle() {
+// ---------------------------------------------------------------
+// 組版の寸法
+// ---------------------------------------------------------------
+function getLayoutMetrics() {
     const paper = getPageSize();
     const settings = state.currentSettings;
 
@@ -87,12 +90,326 @@ export function getPageStyle() {
         paper.width - settings.marginLeft - settings.marginRight;
 
     const fontSizeMm = settings.fontSize * 25.4 / 72;
+    const glyphMm = measureGlyphAdvanceMm(settings.fontSize);
 
+    // 字間。最後の1文字の後ろにも字間が付くので、
+    // 本文の高さは getPageStyle で字間1つ分だけ広げている。
     const charSpacing = chars > 1
-        ? (contentHeight - fontSizeMm * chars) / (chars - 1)
+        ? (contentHeight - glyphMm * chars) / (chars - 1)
         : 0;
 
     const columnPitch = contentWidth / lines;
+
+    return {
+        paper,
+        settings,
+        chars,
+        lines,
+        contentHeight,
+        contentWidth,
+        fontSizeMm,
+        charSpacing,
+        columnPitch,
+    };
+}
+
+function applyPageVariables(element, metrics) {
+    const { paper, settings } = metrics;
+
+    element.style.width = `${paper.width}mm`;
+    element.style.height = `${paper.height}mm`;
+    element.style.setProperty("--margin-top", `${settings.marginTop}mm`);
+    element.style.setProperty("--margin-bottom", `${settings.marginBottom}mm`);
+    element.style.setProperty("--margin-left", `${settings.marginLeft}mm`);
+    element.style.setProperty("--margin-right", `${settings.marginRight}mm`);
+    element.style.setProperty("--font-size", `${settings.fontSize}pt`);
+    element.style.setProperty("--char-spacing", `${metrics.charSpacing}mm`);
+    element.style.setProperty("--column-pitch", `${metrics.columnPitch}mm`);
+}
+
+// ---------------------------------------------------------------
+// 列数の測定（実際に折り返した結果を測る）
+// ---------------------------------------------------------------
+let measurer = null;
+let measureCache = new Map();
+let measureCacheSignature = "";
+
+function ensureMeasurer() {
+    if (!measurer) {
+        const root = document.createElement("div");
+        root.className = "page-measurer";
+        root.setAttribute("aria-hidden", "true");
+        root.style.cssText =
+            "position:absolute;left:-100000px;top:0;" +
+            "visibility:hidden;pointer-events:none;";
+
+        const content = document.createElement("div");
+        content.className = "page-content";
+
+        const editor = document.createElement("div");
+        editor.className = "page-editor";
+
+        const probe = document.createElement("div");
+        probe.className = "novel-paragraph";
+
+        editor.appendChild(probe);
+        content.appendChild(editor);
+        root.appendChild(content);
+        document.body.appendChild(root);
+
+        measurer = { root, editor, probe };
+    }
+
+    return measurer;
+}
+
+// 全角1文字の実際の送り幅（mm）。
+// フォントによっては文字サイズ(1em)と一致しないため、実測する。
+const glyphAdvanceCache = new Map();
+
+function measureGlyphAdvanceMm(fontSizePt) {
+    const cached = glyphAdvanceCache.get(fontSizePt);
+
+    if (cached !== undefined) return cached;
+
+    const { editor } = ensureMeasurer();
+    const count = 20;
+
+    const span = document.createElement("span");
+    span.style.cssText =
+        "display:inline-block;white-space:nowrap;letter-spacing:0;" +
+        `font-size:${fontSizePt}pt;`;
+    span.textContent = "あ".repeat(count);
+
+    editor.appendChild(span);
+    const heightPx = span.getBoundingClientRect().height;
+    span.remove();
+
+    const nominalMm = fontSizePt * 25.4 / 72;
+    let advanceMm = heightPx / count * 25.4 / 96;
+
+    // 測定できなかった場合は文字サイズで代用する
+    if (!Number.isFinite(advanceMm) || advanceMm <= 0) {
+        advanceMm = nominalMm;
+    }
+
+    glyphAdvanceCache.set(fontSizePt, advanceMm);
+    return advanceMm;
+}
+
+function getMeasurer(metrics) {
+    ensureMeasurer();
+    applyPageVariables(measurer.root, metrics);
+
+    // 描画用の<style>は再描画のたびに作り直されるため、分割の計算時点では
+    // 古い設定のままになっている。測定側は必ず現在の設定を直接指定する。
+    measurer.editor.style.height =
+        `calc(100% + ${metrics.charSpacing}mm + 0.2mm)`;
+
+    const signature = JSON.stringify([
+        metrics.paper,
+        metrics.chars,
+        metrics.lines,
+        metrics.settings.marginTop,
+        metrics.settings.marginBottom,
+        metrics.settings.marginLeft,
+        metrics.settings.marginRight,
+        metrics.settings.fontSize,
+    ]);
+
+    if (signature !== measureCacheSignature || measureCache.size > 30000) {
+        measureCache = new Map();
+        measureCacheSignature = signature;
+    }
+
+    return measurer;
+}
+
+function cacheKey(text, noIndent) {
+    return (noIndent ? "1" : "0") + text;
+}
+
+function widthToColumns(width, metrics) {
+    const pitchPx = metrics.columnPitch * 96 / 25.4;
+    return Math.max(1, Math.round(width / pitchPx));
+}
+
+// 段落が占める列数（空の段落は1列）
+function measureColumns(text, noIndent, metrics) {
+    if (text === "") return 1;
+
+    const key = cacheKey(text, noIndent);
+    const cached = measureCache.get(key);
+
+    if (cached !== undefined) return cached;
+
+    const { probe } = getMeasurer(metrics);
+
+    probe.classList.toggle("no-indent", noIndent);
+    probe.textContent = text;
+
+    const columns = widthToColumns(probe.offsetWidth, metrics);
+
+    measureCache.set(key, columns);
+    return columns;
+}
+
+// 多数の段落をまとめて測る（レイアウト計算を1回にするため）
+function prefillColumns(items, metrics) {
+    const { editor } = getMeasurer(metrics);
+    const pending = [];
+    const fragment = document.createDocumentFragment();
+
+    for (const { text, noIndent } of items) {
+        if (text === "") continue;
+
+        const key = cacheKey(text, noIndent);
+
+        if (measureCache.has(key)) continue;
+
+        const element = document.createElement("div");
+        element.className = noIndent
+            ? "novel-paragraph no-indent"
+            : "novel-paragraph";
+        element.textContent = text;
+
+        fragment.appendChild(element);
+        pending.push({ key, element });
+    }
+
+    if (pending.length === 0) return;
+
+    editor.appendChild(fragment);
+
+    for (const { key, element } of pending) {
+        measureCache.set(key, widthToColumns(element.offsetWidth, metrics));
+    }
+
+    for (const { element } of pending) {
+        element.remove();
+    }
+}
+
+// room列に収まる最大の文字数（コードポイント数）
+function fitPrefix(characters, noIndent, room, metrics) {
+    if (room <= 0) return 0;
+
+    const fits = count => measureColumns(
+        characters.slice(0, count).join(""),
+        noIndent,
+        metrics
+    ) <= room;
+
+    let low = 0;
+    let high = Math.min(characters.length, room * metrics.chars + 1);
+
+    while (fits(high)) {
+        low = high;
+
+        if (high >= characters.length) return high;
+
+        high = Math.min(characters.length, high * 2);
+    }
+
+    while (high - low > 1) {
+        const middle = (low + high) >> 1;
+
+        if (fits(middle)) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+
+    return low;
+}
+
+function isNoIndentParagraph(text) {
+    return (
+        text.length === 0 ||
+        text.startsWith("「") ||
+        text.startsWith("『")
+    );
+}
+
+// 本文を、実際の折り返し結果（1ページ = 行数ぶんの列）で分割する。
+// 各ページの文字列をつなげると、元の本文に戻る。
+export function splitIntoPages(content) {
+    const metrics = getLayoutMetrics();
+    const maxColumns = metrics.lines;
+
+    const paragraphs = content.split("\n");
+    const lastIndex = paragraphs.length - 1;
+
+    getMeasurer(metrics);
+
+    prefillColumns(
+        paragraphs.map(text => ({
+            text,
+            noIndent: isNoIndentParagraph(text),
+        })),
+        metrics
+    );
+
+    const pages = [];
+    let current = "";
+    let used = 0;
+
+    const flush = () => {
+        pages.push(current);
+        current = "";
+        used = 0;
+    };
+
+    paragraphs.forEach((paragraph, index) => {
+        const newline = index < lastIndex ? "\n" : "";
+
+        let rest = paragraph;
+        let noIndent = isNoIndentParagraph(paragraph);
+
+        for (;;) {
+            const columns = measureColumns(rest, noIndent, metrics);
+            const room = maxColumns - used;
+
+            if (columns <= room) {
+                current += rest + newline;
+                used += columns;
+                return;
+            }
+
+            const characters = [...rest];
+            let take = fitPrefix(characters, noIndent, room, metrics);
+
+            if (take === 0) {
+                if (used > 0) {
+                    flush();
+                    continue;
+                }
+
+                take = 1; // 無限ループ防止
+            }
+
+            const head = characters.slice(0, take).join("");
+
+            current += head;
+            used += measureColumns(head, noIndent, metrics);
+            flush();
+
+            rest = characters.slice(take).join("");
+            noIndent = true; // 前のページから続く部分は字下げしない
+        }
+    });
+
+    if (current !== "" || used > 0 || pages.length === 0) {
+        pages.push(current);
+    }
+
+    return pages;
+}
+
+export function getPageStyle() {
+    const metrics = getLayoutMetrics();
+    const { paper, settings } = metrics;
 
     const style = document.createElement("style");
 
@@ -105,8 +422,21 @@ export function getPageStyle() {
             --margin-left: ${settings.marginLeft}mm;
             --margin-right: ${settings.marginRight}mm;
             --font-size: ${settings.fontSize}pt;
-            --char-spacing: ${charSpacing}mm;
-            --column-pitch: ${columnPitch}mm;
+            --char-spacing: ${metrics.charSpacing}mm;
+            --column-pitch: ${metrics.columnPitch}mm;
+        }
+
+        /* 字間は最後の文字の後ろにも付くため、その分だけ高さを広げて
+           ちょうど「1行の文字数」だけ並ぶようにする */
+        .page .page-editor,
+        .page-measurer .page-editor {
+            height: calc(100% + ${metrics.charSpacing}mm + 0.2mm);
+        }
+
+        /* ページ末尾の改行（幅を持たない） */
+        .novel-paragraph.page-tail {
+            width: 0;
+            overflow: hidden;
         }
 
         @media print {
@@ -114,17 +444,79 @@ export function getPageStyle() {
                 size: ${paper.width}mm ${paper.height}mm;
                 margin: 0;
             }
+
+            .page-measurer {
+                display: none !important;
+            }
+
+            #pages {
+                transform: none !important;
+                margin-bottom: 0 !important;
+            }
         }
     `;
 
     return style;
 }
 
+// 段落（div）1つぶんの文字列。末尾の <br> は空行の目印なので無視する。
+function paragraphText(node) {
+    const children = [...node.childNodes];
+    let text = "";
+
+    children.forEach((child, index) => {
+        if (child.nodeType === Node.TEXT_NODE) {
+            text += child.data;
+        } else if (child.nodeName === "BR") {
+            if (index < children.length - 1) text += "\n";
+        } else if (child.nodeType === Node.ELEMENT_NODE) {
+            text += paragraphText(child);
+        }
+    });
+
+    return text;
+}
+
+// innerText は空行や折り返しの扱いが環境に左右されるため、
+// DOMの構造（1段落 = 1つのdiv）から直接文字列を作る。
 function getEditorText(editor) {
-    return editor.innerText
-        .replace(/\r\n/g, "\n")
-        .replace(/\r/g, "\n")
-        .replace(/\n$/, "");
+    const paragraphs = [];
+    let inline = null;
+
+    const flushInline = () => {
+        if (inline !== null) {
+            paragraphs.push(inline);
+            inline = null;
+        }
+    };
+
+    const nodes = [...editor.childNodes];
+
+    nodes.forEach((node, index) => {
+        const isBlock =
+            node.nodeType === Node.ELEMENT_NODE &&
+            (node.nodeName === "DIV" || node.nodeName === "P");
+
+        if (isBlock) {
+            flushInline();
+            paragraphs.push(paragraphText(node));
+            return;
+        }
+
+        if (inline === null) inline = "";
+
+        if (node.nodeType === Node.TEXT_NODE) {
+            inline += node.data;
+        } else if (node.nodeName === "BR") {
+            if (index < nodes.length - 1) inline += "\n";
+        } else if (node.nodeType === Node.ELEMENT_NODE) {
+            inline += paragraphText(node);
+        }
+    });
+
+    flushInline();
+
+    return paragraphs.join("\n");
 }
 
 export function getCurrentContentFromPages() {
@@ -184,12 +576,7 @@ function getSelectionOffset(editor) {
     const temp = document.createElement("div");
     temp.appendChild(before.cloneContents());
 
-    const text = temp.innerText
-        .replace(/\r\n/g, "\n")
-        .replace(/\r/g, "\n")
-        .replace(/\n$/, "");
-
-    return [...text].length;
+    return [...getEditorText(temp)].length;
 }
 
 function getGlobalSelectionOffset(editor) {
@@ -274,6 +661,18 @@ export function focusEditorAt(globalOffset) {
 
                 if (target <= position + paragraphLength) {
                     let local = target - position;
+
+                    if (nodes.length === 0) {
+                        // 空の段落（<br>のみ）は先頭にキャレットを置く
+                        const range = document.createRange();
+                        range.setStart(paragraph, 0);
+                        range.collapse(true);
+
+                        const selection = window.getSelection();
+                        selection.removeAllRanges();
+                        selection.addRange(range);
+                        return;
+                    }
 
                     for (const current of nodes) {
                         const chars = [...current.textContent];
@@ -683,6 +1082,12 @@ export function renderPages(focusOffset = null) {
 
         const paragraphs = pageText.split("\n");
 
+        // ページ末尾の改行は、幅を持たない段落として表す
+        const hasTail =
+            index < pages.length - 1 &&
+            paragraphs.length > 1 &&
+            paragraphs[paragraphs.length - 1] === "";
+
         paragraphs.forEach((paragraphText, paragraphIndex) => {
             const paragraph = document.createElement("div");
             paragraph.className = "novel-paragraph";
@@ -705,7 +1110,18 @@ export function renderPages(focusOffset = null) {
                 paragraph.classList.add("no-indent");
             }
 
-            paragraph.textContent = paragraphText;
+            if (isEmpty) {
+                // 空の段落は <br> を入れないと幅が0になり、
+                // 空行が消えて原稿の改行が失われる
+                paragraph.appendChild(document.createElement("br"));
+            } else {
+                paragraph.textContent = paragraphText;
+            }
+
+            if (hasTail && paragraphIndex === paragraphs.length - 1) {
+                paragraph.classList.add("page-tail");
+            }
+
             editor.appendChild(paragraph);
         });
 
@@ -813,7 +1229,9 @@ export function selectTextRange(globalStart, globalEnd) {
 
                 return {
                     node: paragraph,
-                    offset: paragraph.childNodes.length,
+                    offset: nodes.length === 0
+                        ? 0
+                        : paragraph.childNodes.length,
                 };
             }
 
